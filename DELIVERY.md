@@ -6,6 +6,75 @@
 
 ---
 
+# 第二轮交付（2026-12-02）：UDP 重传去重、配对状态与两路队列修复
+
+本轮任务：**PTP 透明时钟收到 UDP 重传时，同一序号的 Sync/Follow_Up 可能重复进入；修复配对状态和两路队列**，并在 `/docs` 演示重复帧、暂缓恢复、超时查询。完整演示手册见新增的 **[`docs/duplicate-retransmission-demo.md`](docs/duplicate-retransmission-demo.md)**。
+
+## R1. 根因（修复前实测复现）
+
+旧 `_handle_message` 对每个到达帧无条件覆盖 `sync/follow_ingress_perf_ns`、`sync/follow_summary`、`follow_msg`，并在每次 Sync 到达时向两路队列各 `put` 一个 Sync、在 Follow 配对分支重复入队；配对/等待分支用 `rec.status != "paired"` 判断，导致：
+
+1. **等待态重复 Sync**：重传 Sync 覆盖首个入站时间戳（驻留锚点被污染）、`_arm_watchdog` 取消并重建看门狗（超时被顺延）、两路各多排一个 Sync → 每路发出 2 份 Sync。
+2. **已配对态重复 Follow**：`status=="paired"` 使处理落入 else，状态被改回 `awaiting-sync` 并重新 arm 看门狗；看门狗到期后把已完成配对改成 `timeout/missing=unknown`，`stats.timeout` 多计。
+3. **超时后重复 Sync**：timeout 记录被重传帧重新打开为 `awaiting-follow`、再次入队 → 超时结论不稳定、每路出现第 2 帧 Sync（复现脚本 `/tmp/ptp-work/repro_dup.py` 修复前实测：seq7001 两路实收时序 `[Sync, Sync, Follow_Up]`、状态打印为 `awaiting-sync`；seq7002 超时后重复 Sync 使状态回到 `awaiting-follow`、每路 Sync 计数翻倍）。
+4. **暂缓态重复帧**：hold 的一路队列会为每个重复副本积压额外 OutItem，恢复后多发。
+
+## R2. 修复内容（已核对的改动清单）
+
+| 文件 | 改动 |
+| --- | --- |
+| `app/store.py` | `PairRecord` 新增 `sync_seen/follow_seen`（每类型首帧标记）、`sync_duplicates/follow_duplicates/late_frames` 计数、`last_duplicate_kind/wall`，并全部进入 `/api/pair` 序列化；`PathPairResult` 新增 `sync_forwarded`（与既有 `follow_forwarded` 对称）；`Store.stats` 新增 `duplicate_sync/duplicate_follow_up/late_after_timeout/egress_dup_suppressed`（reset 自动清零）。 |
+| `app/engine.py` | 重写 `_handle_message` 为**首帧优先状态机**：① 同键（`PairKey`=domain+ClockIdentity+sourcePort+seq）同类型已见 → 计数 + `duplicate-frame` 事件后立即返回，**任何状态（awaiting-*/paired/timeout/hold）都不入队、不改首时间/首修正/首帧、不碰看门狗与 status**；② 该类型首帧但记录已 `timeout` → 记 `late-after-timeout`/`late_frames`，超时定稿不重开；③ 仅首帧写首次时间戳/摘要/`follow_msg` 并走配对。`OutItem` 新增 `recv_perf_ns`，Sync 驻留锚定**首个 Sync 项自带入站戳**。`_process_item` 增加每路每键每类型 `sync_forwarded/follow_forwarded` 出口兜底闸门（重复项在 `sendto` 前拦截并计 `egress_dup_suppressed`），Sync 发送后置 `sync_forwarded`；Follow 补偿严格用 `item.base_correction_raw`（首个 Follow 原值）+ 本路首个 Sync 驻留。新增 `inject_retransmit()` 脚本化真实 UDP 重传注入（Sync×(1+extra)、Follow×(1+extra)，副本分别落在等待/已配对态）。 |
+| `app/api.py` | 新增 `POST /api/drill/retransmit`（`RetransmitRequest`，OpenAPI/Swagger `/docs` 可直接试调，路径数 19→**20**，版本 1.0.0→1.1.0，描述补充去重语义与手册链接）；`GET /api/residence` 每行补充 `sync_accepted/follow_up_accepted/sync_duplicates/follow_up_duplicates/late_frames_after_timeout` 与 `sync_forwarded`。 |
+| `app/static/index.html` | 场景区新增紫色按钮 **⑤ UDP 重传: 同序号各发 3 份(去重演示)** 与 `retransmit()`；驻留表新增“重复 S/F”列（colspan 同步 10→11）；统计区新增“重传去重”计数行；面板提示指向 `docs/` 手册与演示脚本。内联 JS 通过 `node --check`。 |
+| `scripts/ptp_drill.py` | 独立外部 UDP 客户端新增 `--sync-extra/--follow-extra/--repeat-gap-ms`（`send_with_repeats`），可从宿主机/另一容器复现真实重传（含 `--mode sync-only --sync-extra N` 超时后重传）。 |
+| `scripts/demo_retransmit.py` | **新增**三步演示核验脚本：Act1 重复帧去重（11 项）、Act2 暂缓期间重传+恢复（12 项）、Act3 双向超时查询+超时后重传稳定（12 项，共 **35 项断言**），输出 transcript 与 `data/demo-duplicates-report.json`，失败退出码 1。 |
+| `scripts/run_scenarios.py` | 新增 **S6 重传去重场景（16 项断言）**：S6a `retransmit` 2606 核对计数/首修正/每路两帧/修正链/全局计数；S6b 2607 超时后 3 个重复 Sync 核对结论稳定与 `stats.timeout=1`。E2E 总数 35→**51**。脚本现可导入 `app.ptp` 构造 HEX 走 `/api/drill/send-hex`。 |
+| `tests/test_engine.py` | 新增 6 个回归测试（引擎测试 8→**14**，全套 16→**22**）：`test_09` 重复 Sync/Follow（含携带**不同 correction/时间戳的脏副本**）只收首帧、跨看门狗周期仍 paired；`test_10` hold B 期间脚本+HEX 重复帧不增队列、恢复后每路 1/1 且 B 驻留含暂缓；`test_11` Sync-only 超时后 3 个重复 Sync 结论/计数/实收稳定；`test_12` Follow-only 超时后重复 Follow 稳定且零出口；`test_13` `forward-raw` 超时策略下孤儿 Follow 及其重复只转发一份；`test_14` 直接向队列塞重复 OutItem 时出口兜底闸门拦截（`egress_dup_suppressed≥2`、实收仍 2 帧）。 |
+| `docs/duplicate-retransmission-demo.md` | **新增** `/docs` 三步演示手册：去重语义与状态表、Act1/2/3 的 curl 与 Swagger 操作、预期值、最终轮实测数据、Compose 复跑命令。 |
+| `docker-compose.yml` / `Dockerfile` | **保留并增强 Compose**：新增 `dup-demo` 服务（profile `demo`，依赖 `ptp-tc` 健康，跑 `demo_retransmit.py`，报告挂到 `./data`）；Dockerfile 增加 `COPY docs ./docs`。原有 `ptp-tc`/`drill`/`test` 三服务与端口/卷/健康检查不变。 |
+| `README.md` | 顶部特性、入口表（20 路径+手册链接）、profile、本地核验命令、`/docs 操作路径`（新增第 0 步重传演示）、架构图去重层、目录与测试计数全部同步。 |
+
+## R3. 自测与实测结果（交付前已跑）
+
+环境：沙箱 Python 3.11.2，新建 `/tmp/ptpvenv` 安装 `requirements.txt`（fastapi 0.165.0 / uvicorn 0.55.0 / pydantic 2.14.4）；服务以与 Dockerfile CMD 相同的 `uvicorn app.api:app` 实跑于 127.0.0.1:8000，UDP 3190/3301/3302 真实环回。
+
+1. **单元/引擎测试**：`python -m unittest discover -s tests` → **Ran 22 tests … OK**；最终代码连续 4 轮（含新增 test_13/14 后 3 轮）全部通过，耗时约 7s/轮，无时序 flake。`python -m compileall app scripts tests` 通过；仪表盘内联 JS `node --check` 通过。
+2. **三步演示（对运行中的 HTTP 服务 + 真实 UDP）**：`python scripts/demo_retransmit.py` → **35/35 PASS，退出码 0，连跑 2 轮**；报告 `data/demo-duplicates-report.json`。最终轮关键数据：
+   - Act1 seq=6101（原修正 4321ns，注入 Sync×3/Follow×3）：`sync_duplicates=2/follow_up_duplicates=2`，状态全程 paired；A 驻留 0.308283ms → Follow correction **312,604ns**（下游实收同值）；B 驻留 0.450271ms → **454,592ns**（下游同值）；两路 `sync_sent/follow_sent=1/1`。
+   - Act2 seq=6202（hold B，暂缓期另发 HEX 重复对）：暂缓中 B 零实收、`sync_egress_wall=null`、去重 3/3、队列深度 ≤1；恢复后 B 实收 `[Sync,Follow_Up]` 两帧，驻留 **722.63204ms** → correction **722,632,140ns**（=100+722,632,040）；A 驻留 0.307933ms 不受影响；两路计数 1/1。
+   - Act3 seq=6303/6304（超时 0.6s）：Sync-only → `timeout/missing=follow`，超时后 3 个重复 Sync 计 `sync_duplicates=3` 而结论不变、每路仍 1 帧 Sync、`stats.timeout=1`；Follow-only → `timeout/missing=sync`，2 个重复 Follow 被去重、drop 零出口；终态 `stats.timeout=2, late_after_timeout=0`。
+3. **全量 E2E**：`python scripts/run_scenarios.py --base-url http://127.0.0.1:8000 --udp-host 127.0.0.1 --udp-port 3190` → **51/51 PASS，退出码 0**（日志 `/tmp/ptp-work/scenarios-final.log`，报告 `data/verify-report-dedup-final.json`）；S1–S5 原场景（120ms 延迟、乱序、hold、双向超时、外部 ptp_drill 子进程）无回归，S6 16 项全过。
+4. **外部真实 UDP 重传抽查**：`python scripts/ptp_drill.py --seq 4401 --correction-ns 888 --sync-extra 2 --follow-extra 2` 实际发出 6 个 UDP 数据报；API 核对去重 2/2、首修正 888ns 保留，两路 captured 时序均为 `[Sync, Follow_Up]` 且修正链精确（A 202,731ns = 888+201,843；B 277,253ns = 888+276,365）。
+5. **HTTP/文档面**：`GET /docs` → 200；`/openapi.json` 200 且含 `/api/drill/retransmit`（20 路径）；`GET /` 200 且含⑤号按钮；全部核验期间 uvicorn 日志无 traceback、无 HTTP 5xx（`5xx count: 0`），事件流无 `*-error`。
+6. **Compose 校验**：下载 Docker Compose v2.29.7 独立二进制执行 `docker-compose -f docker-compose.yml --project-directory /workspace config --quiet` → **COMPOSE_CONFIG_VALID**；`--profile drill|test|demo` 分别渲染出 `ptp-tc+drill`、`ptp-tc+test`、`ptp-tc+dup-demo`，YAML 解析四个服务正常。
+
+## R4. 需求逐条兑现
+
+| 用户要求 | 兑现位置与证据 |
+| --- | --- |
+| 同一(domain、源时钟、源端口、序号)每种报文只接受首帧 | `engine._handle_message` 步骤 1/3 + `store.PairRecord.sync_seen/follow_seen`；`test_09`（含脏副本）、外部客户端抽查、Act1/S6a |
+| 重复帧在等待、已配对、超时或一路暂缓时不得再次排队 | 去重早返回位于一切状态变更/入队/看门狗之前；`test_09`（等待+paired）、`test_10`（hold）、`test_11/12`（timeout）；Act2/Act3 |
+| 不得改写首次时间/修正值或重开状态 | 首帧字段只写一次；重复分支不触碰；`test_09` 断言首 `origin_nanos=0`、首 correction=4321（副本带 9999ns/不同时间戳）；跨 0.5s 看门狗周期后仍 paired、`timeout=0` |
+| 每路只发一份 Sync/Follow_Up | 入口去重 + 每路 FIFO 单 worker + 出口 `sync_forwarded/follow_forwarded` 兜底；`test_09/10/13/14` 与 Act1/2 的 `sync_sent/follow_sent=1/1`、captured 每路恰好 2 帧 |
+| 按首个 Sync 的驻留补偿首个 Follow_Up | `OutItem.recv_perf_ns` 锚定首 Sync；修正链定点精确断言（`after_raw == before_raw + residence_ns*65536`），Act1/2/S6/外部抽查三方对账一致 |
+| 缺帧超时结果保持稳定 | timeout 终态 + 重复帧不重 arm 看门狗；`test_11/12` 断言状态/missing/`stats.timeout` 不变；Act3 超时后 3+2 重传结论稳定 |
+| 保留 Docker Compose | 原服务/端口/卷/healthcheck 全部保留，新增 `demo` profile；`compose config` 三 profile 校验通过 |
+| 在 /docs 演示重复 Sync/Follow_Up、暂缓恢复、超时查询 | 新 `/api/drill/retransmit` 在 Swagger `/docs` 可见可试；`docs/duplicate-retransmission-demo.md` 给出 /docs+curl 三步手册与实测；仪表盘⑤号一键按钮；`scripts/demo_retransmit.py` 与 compose `dup-demo` 可留证 |
+| 交付前核对改动并自测，说明已实现/实测/未完成 | 本节 + R3 实测 + R5 未完成项；报告 JSON 落 `data/` |
+
+## R5. 未完成项 / 限制（如实说明）
+
+1. **未在真实 Docker daemon 中构建/启动容器**：本沙箱无 `docker`/`podman` CLI 与 `/var/run/docker.sock`（仅有 `/usr/local/bin/docker-entrypoint.sh` 镜像内脚本），故 Compose 只做了 v2.29.7 `config` 静态校验；容器内 `dup-demo`/`drill`/`test` profile 的实际运行请在交付环境执行（命令见 `docs/duplicate-retransmission-demo.md` 第 5 节）。应用代码与 Dockerfile 基础镜像同版本 Python 3.11，且本地已用相同 uvicorn 入口实跑全部核验。
+2. **出口兜底闸门没有在正常流量中触发**：入口首帧去重已保证重复项不入队，`egress_dup_suppressed` 实测为 0；该闸门由 `test_14` 直接注入重复 OutItem 验证，属纵深防御。
+3. **超时后“缺失半的迟到首帧”策略取严**：本轮把 `timeout` 作为终态，超时后到达的**首个**缺失半帧也不重开配对（计 `late_after_timeout`），以满足“超时结果稳定”；这比首轮“迟到即重新配对”更严格。现有 22 个测试与 51 项 E2E 均不依赖旧的迟到重配行为。若业务希望“超时后宽限到达仍可配对”，可改为按可配置宽限期处理。
+4. 沿用首轮限制：协议仅 Sync/Follow_Up 最小集；驻留为软件单调钟而非硬件时间戳；默认同进程 UDP 回环观测；内存态存储 + JSONL 审计；hold/delay 为应用层模拟。
+5. 本轮新增的 `data/demo-duplicates-report.json`、`data/verify-report-dedup-final.json` 与既有 `data/verify-report-*.json` 同为运行产物（`.gitignore` 忽略 `/data/*.json`），作为实测证据保留在工作区。
+
+---
+
+# 附录：首轮交付报告（2026-12-02 初始版本，仍有效）
+
 ## 1. 任务要求与兑现情况
 
 | 要求 | 兑现 |

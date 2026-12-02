@@ -81,6 +81,7 @@ class PathPairResult:
     residence_added_ns: Optional[int] = None
     correction_after_raw: Optional[int] = None
     correction_after_ns: Optional[float] = None
+    sync_forwarded: bool = False  # 本路该键的首帧 Sync 是否已实际 sendto(每路只发一份)
     follow_forwarded: bool = False
     note: Optional[str] = None
 
@@ -101,6 +102,7 @@ class PathPairResult:
                 round(self.correction_after_ns, 6) if self.correction_after_ns is not None else None
             ),
             "correction_after_raw": self.correction_after_raw,
+            "sync_forwarded": self.sync_forwarded,
             "follow_forwarded": self.follow_forwarded,
             "note": self.note,
         }
@@ -122,7 +124,15 @@ class PairRecord:
     timeout_s: float = 2.0
     sync_summary: Optional[dict] = None
     follow_summary: Optional[dict] = None
-    follow_msg: Optional[PtpMessage] = None  # 保留原始 Follow_Up 帧, 供先到缓存/超时处理
+    follow_msg: Optional[PtpMessage] = None  # 保留首个 Follow_Up 原始帧, 供先到缓存/超时处理
+    # ---- UDP 重传去重: 同一 PairKey 下每种报文只接受首帧 ----
+    sync_seen: bool = False  # 首帧 Sync 已接受(之后的 Sync 一律视为重传)
+    follow_seen: bool = False  # 首帧 Follow_Up 已接受
+    sync_duplicates: int = 0  # 被丢弃的重复 Sync 帧数
+    follow_duplicates: int = 0  # 被丢弃的重复 Follow_Up 帧数
+    late_frames: int = 0  # 超时定稿后才到达的帧(首帧迟到或重传, 均不重开结果)
+    last_duplicate_kind: Optional[str] = None
+    last_duplicate_wall: Optional[str] = None
     paths: dict[str, PathPairResult] = field(default_factory=dict)
     watchdog_task: Any = None  # asyncio.Task, 不序列化
 
@@ -137,6 +147,13 @@ class PairRecord:
             "missing": self.missing,
             "paired_wall": self.paired_wall,
             "timeout_s": self.timeout_s,
+            "sync_accepted": self.sync_seen,
+            "follow_up_accepted": self.follow_seen,
+            "sync_duplicates": self.sync_duplicates,
+            "follow_up_duplicates": self.follow_duplicates,
+            "late_frames_after_timeout": self.late_frames,
+            "last_duplicate_kind": self.last_duplicate_kind,
+            "last_duplicate_wall": self.last_duplicate_wall,
             "sync": self.sync_summary,
             "follow_up": self.follow_summary,
             "paths": [self.paths[p].to_dict() for p in sorted(self.paths)],
@@ -205,6 +222,11 @@ class Store:
             "egress_follow_up": 0,
             "egress_errors": 0,
             "captured": 0,
+            # UDP 重传去重观测
+            "duplicate_sync": 0,        # 同键同类型的重复 Sync 被首帧去重丢弃
+            "duplicate_follow_up": 0,  # 同键同类型的重复 Follow_Up 被去重丢弃
+            "late_after_timeout": 0,    # 配对超时定稿后到达的帧(不重开状态)
+            "egress_dup_suppressed": 0,  # 出口侧每路每键每类型只发一份的兜底拦截
         }
 
     # ---- events / audit -------------------------------------------------

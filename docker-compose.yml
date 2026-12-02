@@ -64,3 +64,20 @@ services:
     profiles: ["test"]
     container_name: ptp-unit-tests
     command: ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]
+
+  # 重复 Sync/Follow_Up 去重 + 暂缓恢复 + 超时查询 三步演示核验
+  #   docker compose --profile demo run --rm dup-demo
+  dup-demo:
+    build: .
+    profiles: ["demo"]
+    container_name: ptp-dup-demo
+    depends_on:
+      ptp-tc:
+        condition: service_healthy
+    environment:
+      BASE_URL: "http://ptp-tc:8000"
+      REPORT_PATH: "/app/data/demo-duplicates-report.json"
+    volumes:
+      - ./data:/app/data
+    command: ["python", "scripts/demo_retransmit.py", "--base-url", "http://ptp-tc:8000",
+              "--report", "/app/data/demo-duplicates-report.json"]

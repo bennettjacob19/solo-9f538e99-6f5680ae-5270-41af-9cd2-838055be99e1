@@ -45,6 +45,9 @@ class OutItem:
     frame: bytes
     base_correction_raw: Optional[int] = None
     note: Optional[str] = None
+    # 该出队项对应首帧的入站单调时间戳; Sync 用它测量"首个 Sync 的驻留",
+    # 不依赖 PairRecord 上可能被(旧版本)改写的字段。
+    recv_perf_ns: Optional[int] = None
 
 
 @dataclass
@@ -365,24 +368,80 @@ class TransparentClock:
                              action=self.settings.timeout_action)
 
     def _handle_message(self, msg, recv_ns: int) -> None:  # msg: PtpMessage
+        """配对状态机 + 两路入队。
+
+        重传去重语义(修复 UDP 重传导致的重复进入):
+          * 去重键 = PairKey(domain, sourceClockId, sourcePort, sequenceId) + 报文类型;
+          * 每种报文(Sync / Follow_Up)在该键下**只接受首帧**;
+          * 重复帧无论到达时处于 awaiting-* / paired / timeout / 某路 hold,
+            都只计数+记事件后返回: 不再次入队、不覆盖首次时间戳/修正值/原始帧、
+            不取消或重-arm 看门狗、不改变 status/missing/order;
+          * 配对一旦 timeout 即定稿: 之后到达的帧(包括缺失半的迟到首帧)也不重开结果。
+        """
         key = msg.key
         key_str = str(key)
         rec = self.store.get_or_create_pair(key)
+        is_sync = msg.message_type == MSG_SYNC
+        already_seen = rec.sync_seen if is_sync else rec.follow_seen
 
-        if msg.message_type == MSG_SYNC:
+        # 1) 同键同类型的重复帧: 任何状态下都直接丢弃, 不触碰任何状态/队列/定时器。
+        if already_seen:
+            if is_sync:
+                rec.sync_duplicates += 1
+                self.store.stats["duplicate_sync"] += 1
+                ordinal = rec.sync_duplicates
+                kind_name = "Sync"
+            else:
+                rec.follow_duplicates += 1
+                self.store.stats["duplicate_follow_up"] += 1
+                ordinal = rec.follow_duplicates
+                kind_name = "Follow_Up"
+            rec.last_duplicate_kind = kind_name
+            rec.last_duplicate_wall = wall_now()
+            self.store.add_event(
+                "duplicate-frame",
+                f"重复 {kind_name} {key_str}: 首帧已接受(当前状态={rec.status}), "
+                f"第 {ordinal} 个重复副本被丢弃; 不重复排队/不改写首次时间与修正/不重开状态",
+                key=key_str,
+                message_type=kind_name,
+                duplicate_ordinal=ordinal,
+                pair_status=rec.status,
+                sync_duplicates=rec.sync_duplicates,
+                follow_up_duplicates=rec.follow_duplicates,
+            )
+            return
+
+        # 2) 该类型的首帧, 但配对已超时定稿 -> 超时结果保持稳定, 不接受迟到帧重开。
+        if rec.status == "timeout":
+            rec.late_frames += 1
+            self.store.stats["late_after_timeout"] += 1
+            self.store.add_event(
+                "late-after-timeout",
+                f"{key_str} 配对已超时定稿(missing={rec.missing}); 迟到的首帧 "
+                f"{msg.message_type_name} 不改变 timeout 结果、不入队",
+                key=key_str,
+                message_type=msg.message_type_name,
+                missing=rec.missing,
+                late_frames=rec.late_frames,
+            )
+            return
+
+        # 3) 首帧正常进入状态机。此后 rec 上的首次时间/摘要/原始帧只在本分支写一次。
+        if is_sync:
+            rec.sync_seen = True
             self.store.stats["ingress_sync"] += 1
-            rec.sync_ingress_perf_ns = recv_ns
+            rec.sync_ingress_perf_ns = recv_ns  # 首个 Sync 的入站时间, 永不被重传覆盖
             rec.sync_ingress_wall = wall_now()
             rec.sync_summary = msg.summary()
 
-            follow_first_pair = rec.follow_ingress_perf_ns is not None and rec.status != "paired"
-            if follow_first_pair:
-                # Follow_Up 先到并已缓存; Sync 到达 -> 立即配对(乱序但不超时)
+            if rec.follow_seen:
+                # Follow_Up 先到并已缓存(首帧); 首个 Sync 到达 -> 立即配对(乱序但不超时)
                 rec.order = "follow-first"
                 rec.status = "paired"
                 rec.paired_wall = wall_now()
                 if rec.watchdog_task is not None:
                     rec.watchdog_task.cancel()
+                    rec.watchdog_task = None
                 self.store.stats["paired"] += 1
                 self.store.add_event("paired", f"{key_str} 配对成功(Follow_Up 先到, 乱序)", order="follow-first",
                                      key=key_str)
@@ -391,7 +450,8 @@ class TransparentClock:
                     if rec.follow_msg is not None:
                         pr.correction_before_raw = rec.follow_msg.correction_raw
                         pr.correction_before_ns = rec.follow_msg.correction_ns
-                    self._enqueue(rt, OutItem("sync", key_str, msg.raw))
+                    # 每路: 先排首个 Sync(携带其入站戳), 再排首个 Follow(用首个 Follow 原修正)
+                    self._enqueue(rt, OutItem("sync", key_str, msg.raw, recv_perf_ns=recv_ns))
                     if rec.follow_msg is not None:
                         self._enqueue(
                             rt,
@@ -402,25 +462,28 @@ class TransparentClock:
                 rec.status = "awaiting-follow"
                 self._arm_watchdog(rec)
                 self.store.add_event(
-                    "sync-ingress", f"入站 Sync seq={msg.sequence_id} domain={msg.domain} -> 两路排队发出",
+                    "sync-ingress", f"入站首个 Sync seq={msg.sequence_id} domain={msg.domain} -> 两路各排队一份",
                     key=key_str,
                 )
                 for rt in self.paths.values():
-                    self._enqueue(rt, OutItem("sync", key_str, msg.raw))
+                    self._enqueue(rt, OutItem("sync", key_str, msg.raw, recv_perf_ns=recv_ns))
 
-        elif msg.message_type == MSG_FOLLOW_UP:
+        else:  # MSG_FOLLOW_UP 的首帧
+            rec.follow_seen = True
             self.store.stats["ingress_follow_up"] += 1
-            rec.follow_ingress_perf_ns = recv_ns
+            rec.follow_ingress_perf_ns = recv_ns  # 首个 Follow 的入站时间, 永不被重传覆盖
             rec.follow_ingress_wall = wall_now()
             rec.follow_summary = msg.summary()
-            rec.follow_msg = msg
+            rec.follow_msg = msg  # 保留首个 Follow 原始帧与首次 correction
 
-            if rec.sync_ingress_perf_ns is not None and rec.status != "paired":
+            if rec.sync_seen:
+                # 首个 Sync 已先到并在等待: 首个 Follow 到达 -> 配对
                 rec.order = "sync-first"
                 rec.status = "paired"
                 rec.paired_wall = wall_now()
                 if rec.watchdog_task is not None:
                     rec.watchdog_task.cancel()
+                    rec.watchdog_task = None
                 self.store.stats["paired"] += 1
                 self.store.add_event("paired", f"{key_str} 配对成功(Sync 先到)", order="sync-first", key=key_str)
                 for rt in self.paths.values():
@@ -432,11 +495,12 @@ class TransparentClock:
                         OutItem("follow", key_str, msg.raw, base_correction_raw=msg.correction_raw),
                     )
             else:
+                # Follow_Up 先到: 缓存首个帧等待首个 Sync(允许乱序)
                 rec.status = "awaiting-sync"
                 self._arm_watchdog(rec)
                 self.store.add_event(
                     "follow-buffered",
-                    f"入站 Follow_Up seq={msg.sequence_id}: Sync 未到, 先缓存等待(允许 Follow_Up 先到)",
+                    f"入站首个 Follow_Up seq={msg.sequence_id}: Sync 未到, 先缓存等待(允许 Follow_Up 先到)",
                     key=key_str, correction_ns=round(msg.correction_ns, 6),
                 )
 
@@ -471,6 +535,15 @@ class TransparentClock:
         pr = rec.paths.get(rt.cfg.path_id) if rec else None
 
         if item.kind == "sync":
+            # 出口兜底: 每路每个配对键的 Sync 只允许实际发出一份
+            if pr is not None and pr.sync_forwarded:
+                self.store.stats["egress_dup_suppressed"] += 1
+                self.store.add_event(
+                    "egress-duplicate-suppressed",
+                    f"{rt.cfg.path_id} 拦截重复 Sync {item.key_str}: 本路首帧 Sync 已发出",
+                    key=item.key_str, path_id=rt.cfg.path_id,
+                )
+                return
             send_ns = perf_now()
             assert rt.egress_transport is not None and rt.target_addr is not None
             rt.egress_transport.sendto(item.frame, rt.target_addr)
@@ -480,13 +553,18 @@ class TransparentClock:
             if pr is not None:
                 pr.sync_egress_perf_ns = send_ns
                 pr.sync_egress_wall = rt.last_sync_wall
-                if rec is not None and rec.sync_ingress_perf_ns is not None:
-                    residence = send_ns - rec.sync_ingress_perf_ns
+                # 驻留锚定**首个 Sync 项自带的入站戳**(首帧只入队一次, 不会被重传改写)
+                ingress_ns = item.recv_perf_ns
+                if ingress_ns is None and rec is not None:
+                    ingress_ns = rec.sync_ingress_perf_ns
+                if ingress_ns is not None:
+                    residence = send_ns - ingress_ns
                     pr.residence_ns = residence
                     rt.last_residence_ns = residence
+                pr.sync_forwarded = True
             self.store.add_event(
                 "egress-sync",
-                f"{rt.cfg.path_id} 发出 Sync seq={self._seq_of(item.frame)}",
+                f"{rt.cfg.path_id} 发出首个 Sync seq={self._seq_of(item.frame)}",
                 key=item.key_str,
                 residence_ns=(pr.residence_ns if pr else None),
                 residence_ms=(round(pr.residence_ns / 1e6, 6) if pr and pr.residence_ns is not None else None),
@@ -494,10 +572,20 @@ class TransparentClock:
             return
 
         # follow
+        # 出口兜底: 每路每个配对键的 Follow_Up 只允许实际发出一份
+        if pr is not None and pr.follow_forwarded:
+            self.store.stats["egress_dup_suppressed"] += 1
+            self.store.add_event(
+                "egress-duplicate-suppressed",
+                f"{rt.cfg.path_id} 拦截重复 Follow_Up {item.key_str}: 本路首帧 Follow 已发出",
+                key=item.key_str, path_id=rt.cfg.path_id,
+            )
+            return
         frame_to_send = item.frame
         if pr is not None:
             pr.correction_before_raw = item.base_correction_raw if item.base_correction_raw is not None else pr.correction_before_raw
             if pr.residence_ns is not None and item.base_correction_raw is not None:
+                # 用本路**首个 Sync** 测得的驻留补偿**首个 Follow** 的原始修正值
                 new_raw = item.base_correction_raw + pr.residence_ns * CORRECTION_SCALE
                 frame_to_send = patch_correction(item.frame, new_raw)
                 pr.residence_added_ns = pr.residence_ns
@@ -640,3 +728,89 @@ class TransparentClock:
                 await asyncio.sleep(max(0.0, gap_ms) / 1000.0)
         self.store.add_event("drill-hex", f"按给定顺序注入 {len(frames_hex)} 帧原始 HEX")
         return sent
+
+    async def inject_retransmit(
+        self,
+        *,
+        sequence_id: Optional[int] = None,
+        domain: int = 0,
+        source_clock_id: str = "020000fffe000001",
+        source_port: int = 1,
+        correction_ns: float = 4321.0,
+        sync_extra: int = 2,
+        follow_extra: int = 2,
+        first_gap_ms: float = 40.0,
+        repeat_gap_ms: float = 25.0,
+    ) -> dict[str, Any]:
+        """模拟 UDP 重传的脚本化注入(全部经真实 UDP 回环进入入站口)。
+
+        发送序列(同一 PairKey、同一序号):
+          Sync 首帧 -> Sync 额外副本 × sync_extra(到达时通常处于 awaiting-follow)
+          -> Follow_Up 首帧(触发配对) -> Follow_Up 额外副本 × follow_extra(到达时已 paired)
+        引擎必须对每种类型只接受首帧: 两路每路最终各只发一份 Sync/Follow_Up。
+        返回逐帧发送计划与配对键, 供 /docs 演示脚本与核验脚本对账。
+        """
+        sync_extra = max(0, min(10, int(sync_extra)))
+        follow_extra = max(0, min(10, int(follow_extra)))
+        clock = clock_id_from_hex(source_clock_id)
+        if sequence_id is None:
+            self.store.auto_seq += 1
+            seq = self.store.auto_seq
+        else:
+            seq = int(sequence_id) & 0xFFFF
+
+        sync_frame = build_sync(
+            domain=domain, sequence_id=seq, clock_id=clock, source_port=source_port,
+            correction_ns=0,
+        )
+        follow_frame = build_follow_up(
+            domain=domain, sequence_id=seq, clock_id=clock, source_port=source_port,
+            correction_ns=correction_ns,
+        )
+        key = f"d{domain}/{clock.hex()}/p{source_port}/seq{seq}"
+        frames_sent: list[dict[str, Any]] = []
+
+        async def _send_copy(kind: str, frame: bytes, copy_index: int, is_first: bool) -> None:
+            await self._send_inject(frame)
+            frames_sent.append({
+                "kind": kind,
+                "copy": copy_index,
+                "is_first": is_first,
+                "bytes": len(frame),
+            })
+
+        # --- Sync: 首帧 + 重传副本(重复帧落在等待状态) ---
+        await _send_copy("Sync", sync_frame, 1, True)
+        for i in range(1, sync_extra + 1):
+            await asyncio.sleep(max(0.0, repeat_gap_ms) / 1000.0)
+            await _send_copy("Sync", sync_frame, i + 1, False)
+        # --- 间隔后发 Follow_Up 首帧(配对) + 重传副本(重复帧落在已配对状态) ---
+        await asyncio.sleep(max(0.0, first_gap_ms) / 1000.0)
+        await _send_copy("Follow_Up", follow_frame, 1, True)
+        for i in range(1, follow_extra + 1):
+            await asyncio.sleep(max(0.0, repeat_gap_ms) / 1000.0)
+            await _send_copy("Follow_Up", follow_frame, i + 1, False)
+
+        result = {
+            "key": key,
+            "domain": domain,
+            "source_clock_id": clock.hex(),
+            "source_port": source_port,
+            "sequence_id": seq,
+            "follow_original_correction_ns": correction_ns,
+            "sync_frames_sent": 1 + sync_extra,
+            "follow_frames_sent": 1 + follow_extra,
+            "sync_duplicate_copies": sync_extra,
+            "follow_duplicate_copies": follow_extra,
+            "first_gap_ms": first_gap_ms,
+            "repeat_gap_ms": repeat_gap_ms,
+            "frames_sent": frames_sent,
+            "expect": "引擎按(domain,clock,port,seq)+类型首帧去重; 每路下游恰好 1 Sync + 1 Follow_Up",
+        }
+        self.store.add_event(
+            "drill-retransmit",
+            f"重传演练注入 {key}: Sync×{result['sync_frames_sent']} "
+            f"(含 {sync_extra} 重复), Follow_Up×{result['follow_frames_sent']} (含 {follow_extra} 重复)",
+            **{k: v for k, v in result.items() if k != "frames_sent"},
+        )
+        return result

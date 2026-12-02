@@ -29,6 +29,9 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from app.ptp import build_sync  # noqa: E402
 
 
 class CheckRunner:
@@ -208,6 +211,7 @@ class CheckRunner:
         self.scenarios["S2_reorder"] = self.s2_reorder()
         self.scenarios["S3_hold_one_path"] = self.s3_hold()
         self.scenarios["S4_pair_timeout"] = self.s4_timeout()
+        self.scenarios["S6_duplicate_retransmit"] = self.s6_duplicate_retransmit()
         if not skip_udp and udp_host:
             self.scenarios["S5_external_udp_client"] = self.s5_external_udp(udp_host, udp_port)
         else:
@@ -344,6 +348,84 @@ class CheckRunner:
         self.put("/api/config", {"pair_timeout_s": 2.0, "timeout_action": "drop"})
         return {"sync_only_seq": seq_s, "follow_only_seq": seq_f,
                 "sync_status": rec_s["status"], "follow_status": rec_f["status"]}
+
+    def s6_duplicate_retransmit(self) -> dict:
+        print("\n== S6 UDP 重传去重: 重复 Sync/Follow 只收首帧 + 超时后重传结论稳定 ==")
+        self.put("/api/config", {"pair_timeout_s": 1.0, "timeout_action": "drop"})
+        self.post("/api/reset")
+        self.post("/api/paths/path-a/control", {"held": False, "delay_ms": 0})
+        self.post("/api/paths/path-b/control", {"held": False, "delay_ms": 0})
+        time.sleep(0.2)
+
+        # S6a: 同一序号 Sync×3 / Follow×3(各含 2 个重传副本; 副本分别落在等待/已配对态)
+        seq = 2606
+        resp = self.post("/api/drill/retransmit", {
+            "sequence_id": seq, "correction_ns": 4321.0,
+            "sync_extra": 2, "follow_extra": 2,
+            "first_gap_ms": 30, "repeat_gap_ms": 20,
+        })
+        plan = resp["retransmit"]
+        self.check("S6a 注入计划 Sync×3/Follow×3(各 2 重复副本)",
+                   plan["sync_frames_sent"] == 3 and plan["follow_frames_sent"] == 3,
+                   f"sync={plan['sync_frames_sent']}, follow={plan['follow_frames_sent']}")
+        rec = self.wait_pair(seq, status="paired", timeout=10)
+        rec = self.wait_settled(seq, timeout=12)
+        self.check("S6a 重复帧后状态仍 paired 且 order=sync-first",
+                   rec["status"] == "paired" and rec["order"] == "sync-first",
+                   f"status={rec['status']}, order={rec['order']}")
+        self.check("S6a 去重计数 sync_duplicates=2 / follow_up_duplicates=2",
+                   rec.get("sync_duplicates") == 2 and rec.get("follow_up_duplicates") == 2,
+                   f"sync_dup={rec.get('sync_duplicates')}, follow_dup={rec.get('follow_up_duplicates')}")
+        self.check("S6a 首个 Follow 修正 4321ns 未被重复帧改写",
+                   abs((rec.get("follow_up") or {}).get("correction_ns", -1) - 4321.0) < 1e-6,
+                   f"first_correction={rec['follow_up']['correction_ns']}ns")
+        for pid in ("path-a", "path-b"):
+            caps = self.wait_captured_types(pid, seq, ["Sync", "Follow_Up"], timeout=10)
+            self.check(f"S6a {pid} 下游每类型恰好 1 帧(共 2)", len(caps) == 2,
+                       f"实收={[c['message_type'] for c in caps]}")
+            pr = self.path_result(rec, pid)
+            self.check(f"S6a {pid} sync/follow 均标记只转发一份",
+                       pr.get("sync_forwarded") is True and pr.get("follow_forwarded") is True,
+                       f"sync_forwarded={pr.get('sync_forwarded')}, follow_forwarded={pr.get('follow_forwarded')}")
+        self.check_correction_chain("S6a", seq, rec)
+        stats = self.get("/api/stats")["stats"]
+        self.check("S6a 全局 duplicate 计数 2/2 且无超时",
+                   stats["duplicate_sync"] == 2 and stats["duplicate_follow_up"] == 2 and stats["timeout"] == 0,
+                   f"dup={stats['duplicate_sync']}/{stats['duplicate_follow_up']}, timeout={stats['timeout']}")
+
+        # S6b: 仅 Sync 超时定稿后, 3 个 Sync 重传副本到达 -> 结论/队列/计数稳定
+        self.put("/api/config", {"pair_timeout_s": 0.6, "timeout_action": "drop"})
+        self.post("/api/reset")
+        time.sleep(0.15)
+        seq2 = 2607
+        self.post("/api/drill/sync-only", {"sequence_id": seq2})
+        rec2 = self.wait_pair(seq2, status="timeout", timeout=6)
+        self.check("S6b 仅Sync -> timeout/missing=follow",
+                   rec2["status"] == "timeout" and rec2["missing"] == "follow",
+                   f"status={rec2['status']}, missing={rec2['missing']}")
+        dup_hex = build_sync(sequence_id=seq2).hex()
+        self.post("/api/drill/send-hex", {"frames_hex": [dup_hex] * 3, "gap_ms": 60})
+        time.sleep(0.7)
+        rec2b = self.pair(seq2)
+        self.check("S6b 超时后 3 个重复 Sync 被计数且不重开结论",
+                   rec2b["status"] == "timeout" and rec2b["missing"] == "follow"
+                   and rec2b.get("sync_duplicates") == 3,
+                   f"status={rec2b['status']}, missing={rec2b['missing']}, "
+                   f"sync_dup={rec2b.get('sync_duplicates')}")
+        for pid in ("path-a", "path-b"):
+            caps = self.captured(pid, seq2)
+            self.check(f"S6b {pid} 超时重传后仍只有 1 帧 Sync",
+                       [c["message_type"] for c in caps] == ["Sync"],
+                       f"实收={[c['message_type'] for c in caps]}")
+        stats2 = self.get("/api/stats")["stats"]
+        self.check("S6b stats.timeout=1(看门狗未重开) / duplicate_sync=3",
+                   stats2["timeout"] == 1 and stats2["duplicate_sync"] == 3,
+                   f"timeout={stats2['timeout']}, duplicate_sync={stats2['duplicate_sync']}")
+
+        self.put("/api/config", {"pair_timeout_s": 2.0, "timeout_action": "drop"})
+        return {"paired_seq": seq, "timeout_seq": seq2,
+                "paired_duplicates": [rec.get("sync_duplicates"), rec.get("follow_up_duplicates")],
+                "timeout_duplicate_sync": rec2b.get("sync_duplicates")}
 
     def s5_external_udp(self, host: str, port: int) -> dict:
         print(f"\n== S5 外部 UDP 客户端: scripts/ptp_drill.py -> {host}:{port} ==")

@@ -103,12 +103,13 @@
       <button class="warn" onclick="reorder()">② 调换入包顺序: Follow_Up 先到</button>
       <button class="danger" onclick="syncOnly()">③ 只发 Sync(测配对超时缺 Follow)</button>
       <button class="danger" onclick="followOnly()">④ 只发 Follow_Up(测超时缺 Sync)</button>
+      <button onclick="retransmit()" style="background:#7c5cff">⑤ UDP 重传: 同序号各发 3 份(去重演示)</button>
     </div>
     <div class="row" style="margin-top:10px">
       <button class="ghost" onclick="resetAll()">↺ 清空运行记录</button>
       <span class="mut" style="font-size:12px">清空配对/实收/事件与计数, 保留暂缓与延迟设置</span>
     </div>
-    <div class="note">API 等价调用: <code>POST /api/drill/burst</code> (<code>order=follow-first</code>)、<code>POST /api/drill/reorder</code>、<code>/api/drill/sync-only</code>、<code>/api/drill/follow-only</code>。</div>
+    <div class="note">API 等价调用: <code>POST /api/drill/burst</code> (<code>order=follow-first</code>)、<code>POST /api/drill/reorder</code>、<code>/api/drill/sync-only</code>、<code>/api/drill/follow-only</code>、<code>POST /api/drill/retransmit</code>(重复帧去重)。三步演示手册: <code>docs/duplicate-retransmission-demo.md</code> 或 <code>python scripts/demo_retransmit.py</code>。</div>
   </section>
 
   <!-- 全局配对配置 -->
@@ -143,10 +144,10 @@
     <div class="table-scroll">
       <table>
         <thead><tr>
-          <th>配对键</th><th>顺序</th><th>配对状态</th><th>出口</th>
+          <th>配对键</th><th>顺序</th><th>配对状态</th><th>出口</th><th>重复 S/F</th>
           <th>驻留 ms</th><th>原修正 ns</th><th>补入驻留 ns</th><th>新修正 ns</th><th>Follow 发出</th><th>备注</th>
         </tr></thead>
-        <tbody id="residenceBody"><tr><td colspan="10" class="mut">暂无数据, 先在上方发起一次演练</td></tr></tbody>
+        <tbody id="residenceBody"><tr><td colspan="11" class="mut">暂无数据, 先在上方发起一次演练</td></tr></tbody>
       </table>
     </div>
   </section>
@@ -231,6 +232,18 @@ async function followOnly() {
     toast('仅注入 Follow_Up seq=' + r.injected.sequence_id + ', 等待配对超时…'); refreshAll(); }
   catch (e) { toast(e.message, true); }
 }
+async function retransmit() {
+  try {
+    const p = seqPayload();
+    const r = await api('POST', '/api/drill/retransmit', {
+      sequence_id: p.sequence_id, correction_ns: p.correction_ns,
+      sync_extra: 2, follow_extra: 2, first_gap_ms: 40, repeat_gap_ms: 25,
+    });
+    const x = r.retransmit;
+    toast(`重传演练 seq=${x.sequence_id}: 发送 Sync×${x.sync_frames_sent}/Follow×${x.follow_frames_sent}, 引擎应各只收首帧(重复计数 2/2)`);
+    setTimeout(refreshAll, 600); refreshAll();
+  } catch (e) { toast('重传注入失败: ' + e.message, true); }
+}
 async function resetAll() {
   try { await api('POST', '/api/reset'); toast('运行记录已清空'); refreshAll(); } catch (e) { toast(e.message, true); }
 }
@@ -281,13 +294,14 @@ async function loadPaths() {
 async function loadResidence() {
   const r = await api('GET', '/api/residence?limit=30');
   const tb = $('residenceBody');
-  if (!r.rows.length) { tb.innerHTML = '<tr><td colspan="10" class="mut">暂无数据</td></tr>'; return; }
+  if (!r.rows.length) { tb.innerHTML = '<tr><td colspan="11" class="mut">暂无数据</td></tr>'; return; }
   tb.innerHTML = r.rows.map(x => `
     <tr>
       <td class="mono wrap">${esc(x.key)}</td>
       <td>${x.order ? (x.order === 'follow-first' ? '<span class="warn-text">Follow先</span>' : 'Sync先') : '—'}</td>
       <td>${badge(x.status)}${x.missing ? ` <span class="bad-text">缺${x.missing}</span>` : ''}</td>
       <td class="mono">${x.path_id}</td>
+      <td class="mono" title="同键同类型被首帧去重丢弃的重复帧数(Sync/Follow)">${x.sync_duplicates || 0}/${x.follow_up_duplicates || 0}</td>
       <td class="mono ${x.residence_ms != null && x.residence_ms > 5 ? 'warn-text' : ''}">${x.residence_ms == null ? '—' : x.residence_ms}</td>
       <td class="mono">${fmtNs(x.correction_before_ns)}</td>
       <td class="mono">${x.residence_added_ns == null ? '—' : x.residence_added_ns}</td>
@@ -324,6 +338,7 @@ async function loadStats() {
   $('statsKv').innerHTML = `
     <span class="k">入站</span><span class="mono">Sync ${s.ingress_sync} · Follow ${s.ingress_follow_up} · 解析错误 ${s.parse_errors}</span>
     <span class="k">配对</span><span class="mono ok-text">成功 ${s.paired}</span> · <span class="mono bad-text">超时 ${s.timeout}</span>
+    <span class="k">重传去重</span><span class="mono" style="color:#b79bff">重复Sync ${s.duplicate_sync ?? 0} · 重复Follow ${s.duplicate_follow_up ?? 0} · 超时后迟到 ${s.late_after_timeout ?? 0} · 出口兜底拦截 ${s.egress_dup_suppressed ?? 0}</span>
     <span class="k">出口</span><span class="mono">Sync ${s.egress_sync} · Follow ${s.egress_follow_up} · 错误 ${s.egress_errors}</span>
     <span class="k">下游实收</span><span class="mono">${s.captured} 帧</span>`;
 }

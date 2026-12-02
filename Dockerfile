@@ -13,10 +13,11 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 复制应用与演练/测试脚本
+# 复制应用与演练/测试脚本、演示文档
 COPY app ./app
 COPY scripts ./scripts
 COPY tests ./tests
+COPY docs ./docs
 
 RUN mkdir -p /app/data
 

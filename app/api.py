@@ -76,6 +76,20 @@ class HexFramesRequest(BaseModel):
     gap_ms: float = Field(20.0, ge=0, le=10000)
 
 
+class RetransmitRequest(BaseModel):
+    """UDP 重传演练: 同一序号的 Sync/Follow_Up 各发首帧 + 若干重复副本。"""
+
+    sequence_id: Optional[int] = Field(None, ge=0, le=65535, description="指定序号; 缺省由引擎自增")
+    domain: int = Field(0, ge=0, le=255)
+    source_clock_id: str = Field("020000fffe000001", description="GM 的 8 字节 ClockIdentity, 16 位十六进制")
+    source_port: int = Field(1, ge=1, le=65535)
+    correction_ns: float = Field(4321.0, description="首个 Follow_Up 携带的原始修正值(ns)")
+    sync_extra: int = Field(2, ge=0, le=10, description="首个 Sync 之后额外发送的重复 Sync 副本数(落在等待状态)")
+    follow_extra: int = Field(2, ge=0, le=10, description="首个 Follow_Up 之后额外发送的重复 Follow 副本数(落在已配对状态)")
+    first_gap_ms: float = Field(40.0, ge=0, le=10000, description="首个 Sync 与首个 Follow_Up 之间的间隔 ms")
+    repeat_gap_ms: float = Field(25.0, ge=0, le=10000, description="同一类型重复副本之间的间隔 ms")
+
+
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     settings = settings or Settings.load()
     engine = TransparentClock(settings)
@@ -94,11 +108,17 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "两路软件交换机(PTP TC)驻留时间核对演练。\n\n"
             "- 真实本地 UDP 收发 Sync / Follow_Up(PTPv2 线格式, 34B 头 + 10B 时间戳)\n"
             "- 按 **时钟域 + 源端口标识 + 序号** 配对; Follow_Up 可先到; 超时记录缺失\n"
+            "- **UDP 重传去重**: 同一 (domain, 源时钟, 源端口, 序号) 下每种报文只接受首帧; "
+            "重复帧在等待/已配对/超时/某路暂缓时均不重复排队、不改写首次时间与修正、不重开状态; "
+            "每路每键只发一份 Sync/Follow_Up, 首个 Follow 按首个 Sync 的驻留补偿\n"
             "- 每路出口先 Sync 后 Follow_Up; 本路 Sync 入站→发出的驻留加到 Follow_Up 原修正值\n"
-            "- 用 `/api/drill/reorder` 调换入包顺序, 用 `/api/paths/{id}/hold` 暂缓一路出口\n"
-            "- 用 `/api/pairs`、`/api/residence`、`/api/paths/{id}/captured` 查看两路实收与修正值"
+            "- 用 `/api/drill/retransmit` 一键注入重复 Sync/Follow_Up; "
+            "用 `/api/drill/reorder` 调换入包顺序; 用 `/api/paths/{id}/hold` 暂缓一路出口\n"
+            "- 用 `/api/pairs`(含 sync_duplicates/follow_up_duplicates 计数)、`/api/residence`、"
+            "`/api/paths/{id}/captured` 查看两路实收与修正值\n"
+            "- 三步演示脚本与 curl 手册见仓库 `docs/duplicate-retransmission-demo.md`"
         ),
-        version="1.0.0",
+        version="1.1.0",
         lifespan=lifespan,
     )
     app.state.engine = engine
@@ -245,6 +265,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     "order": rec.order,
                     "status": rec.status,
                     "missing": rec.missing,
+                    "sync_accepted": rec.sync_seen,
+                    "follow_up_accepted": rec.follow_seen,
+                    "sync_duplicates": rec.sync_duplicates,
+                    "follow_up_duplicates": rec.follow_duplicates,
+                    "late_frames_after_timeout": rec.late_frames,
                     **pr.to_dict(),
                 })
         return {"rows": rows, "count": len(rows)}
@@ -321,6 +346,40 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(400, f"HEX 解析失败: {exc}")
         return {"ok": True, "sent": sent}
+
+    @app.post("/api/drill/retransmit", tags=["演练注入(经UDP)"])
+    async def drill_retransmit(body: RetransmitRequest) -> dict[str, Any]:
+        """一键演示 UDP 重传去重。
+
+        脚本化发送同一序号的 Sync 首帧+重复副本(等待态)与 Follow_Up 首帧+重复副本(已配对态),
+        全部经真实 UDP 回环进入 :3190。预期: `/api/pair` 中
+        `sync_duplicates=sync_extra`、`follow_up_duplicates=follow_extra`,
+        状态始终 `paired`; 两路 captured 对该序号都只有 `[Sync, Follow_Up]` 各一帧。
+        配合 `/api/paths/path-b/hold` 可演示"一路暂缓期间重传也不重复排队"。
+        """
+        try:
+            result = await engine.inject_retransmit(
+                sequence_id=body.sequence_id,
+                domain=body.domain,
+                source_clock_id=body.source_clock_id,
+                source_port=body.source_port,
+                correction_ns=body.correction_ns,
+                sync_extra=body.sync_extra,
+                follow_extra=body.follow_extra,
+                first_gap_ms=body.first_gap_ms,
+                repeat_gap_ms=body.repeat_gap_ms,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return {
+            "ok": True,
+            "retransmit": result,
+            "hint": (
+                "查询 GET /api/pair?sequence_id=... 看 sync_duplicates/follow_up_duplicates 与状态; "
+                "GET /api/paths/{path}/captured?sequence_id=... 应每路仅 1 Sync + 1 Follow_Up; "
+                "三步演示见 docs/duplicate-retransmission-demo.md 或 scripts/demo_retransmit.py"
+            ),
+        }
 
     @app.exception_handler(KeyError)
     async def _key_error_handler(_request, exc: KeyError) -> JSONResponse:  # pragma: no cover
